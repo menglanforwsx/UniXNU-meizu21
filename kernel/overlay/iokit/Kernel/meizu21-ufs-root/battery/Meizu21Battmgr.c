@@ -1,9 +1,11 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "Meizu21Battmgr.h"
 
+/* M2461 wire property IDs from a934734/meizu21-kernel qti_battery_charger.c
+ * (fixed off-by-one vs houji for BATT_TEMP=12, CHG_COUNTER=14, CYCLE_COUNT=15, DESIGN=16, FULL=17). */
 static const struct {uint32_t opcode, property;} fields[Meizu21BmFields] = {
-    {0x30,4}, {0x30,2}, {0x30,0}, {0x32,0}, {0x30,7}, {0x30,13},
-    {0x30,9}, {0x30,15}, {0x30,18}, {0x30,17}, {0x30,16}
+    {0x30,4}, {0x30,2}, {0x30,0}, {0x32,0}, {0x30,7}, {0x30,12},
+    {0x30,9}, {0x30,14}, {0x30,17}, {0x30,16}, {0x30,15}, {0x30,11}
 };
 static void put(uint8_t *p,uint32_t v){for(unsigned i=0;i<4;i++)p[i]=(uint8_t)(v>>(8*i));}
 static uint32_t get(const uint8_t *p){return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;}
@@ -31,6 +33,44 @@ uint32_t meizu21_battmgr_subscribe(uint8_t out[28]){
      * payload. This differs from the older sheng request-type subscription. */
     header(out,4);put(out+4,2);put(out+12,0);put(out+16,0);put(out+20,0);put(out+24,0);return 28;
 }
+uint32_t meizu21_battmgr_set_charge_limit(uint8_t out[MEIZU21_BM_REQUEST_BYTES], uint32_t fcc_ua){
+    if(!out)return 0;
+    header(out,MEIZU21_BM_OP_SET);put(out+12,0);put(out+16,MEIZU21_BM_PROP_CHG_CTRL_LIM);put(out+20,fcc_ua);
+    return MEIZU21_BM_REQUEST_BYTES;
+}
+uint32_t meizu21_battmgr_shutdown_notify(uint8_t out[MEIZU21_BM_SHUTDOWN_BYTES]){
+    if(!out)return 0;
+    header(out,MEIZU21_BM_OP_SHUTDOWN);put(out+4,2);
+    return MEIZU21_BM_SHUTDOWN_BYTES;
+}
+uint32_t meizu21_battery_soc_mapping(uint32_t raw_soc){
+    if(raw_soc>9799u)return 10000u;
+    if(raw_soc>=8300u)return (((raw_soc-8300u)/150u)*100u+9000u)&0xfffcu;
+    if(raw_soc>=5300u)return ((raw_soc-5300u)/100u)*100u+6000u;
+    if(raw_soc>=4000u)return ((raw_soc-4000u)/65u)*100u+4000u;
+    return (raw_soc/100u)*100u;
+}
+uint32_t meizu21_battmgr_thermal_fcc_ua(uint32_t prev_tier, int32_t batt_temp_centi_c, int32_t batt_temp_valid,
+                                        int32_t soc_max_deci_c, uint32_t max_fcc_ua, uint32_t *next_tier_out){
+    uint32_t cap = (max_fcc_ua >= 500000u && max_fcc_ua <= 12000000u) ? max_fcc_ua : 3000000u;
+    uint32_t tier = prev_tier;
+    if(batt_temp_valid && (batt_temp_centi_c >= 4500 || batt_temp_centi_c <= 0)) tier = 3u;
+    else if(tier >= 3u) tier = (batt_temp_valid && batt_temp_centi_c <= 4300 && batt_temp_centi_c >= 200) ? 2u : 3u;
+    if(tier < 3u) {
+        if((batt_temp_valid && batt_temp_centi_c >= 4200) || soc_max_deci_c >= 850) tier = 2u;
+        else if(tier == 2u) tier = ((!batt_temp_valid || batt_temp_centi_c <= 4000) && soc_max_deci_c <= 800) ? 1u : 2u;
+    }
+    if(tier < 2u) {
+        if((batt_temp_valid && batt_temp_centi_c >= 3900) || soc_max_deci_c >= 750) tier = 1u;
+        else if(tier == 1u) tier = ((!batt_temp_valid || batt_temp_centi_c <= 3700) && soc_max_deci_c <= 700) ? 0u : 1u;
+    }
+    if(next_tier_out) *next_tier_out = tier;
+    uint32_t target = cap;
+    if(tier >= 3u) target = 500000u;
+    else if(tier == 2u) target = 1000000u;
+    else if(tier == 1u) target = 2000000u;
+    return target < cap ? target : cap;
+}
 static int advance(Meizu21Battmgr *b,uint64_t now){
     b->awaiting=0;
     if(++b->cursor<Meizu21BmFields)return Meizu21BmAnswer;
@@ -54,6 +94,7 @@ static int valid(unsigned field,int32_t v){
     case Meizu21BmCharge:return v>=0&&v<=20000000;
     case Meizu21BmFull:case Meizu21BmDesign:return v>0&&v<=20000000;
     case Meizu21BmCycles:return v>=0&&v<=10000;
+    case Meizu21BmChgLimMax:return v>=500000&&v<=12000000;
     default:return 0;
     }
 }

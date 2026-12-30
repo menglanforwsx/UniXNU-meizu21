@@ -14,7 +14,7 @@
 #include <kern/clock.h>
 #include "Meizu21Adsp.h"
 #include "Meizu21Battmgr.h"
-extern "C" {volatile int32_t meizu21_battery_stats[16];volatile int32_t meizu21_battery_est[8];}
+extern "C" {volatile int32_t meizu21_battery_stats[16];volatile int32_t meizu21_battery_est[8];int meizu21_thermal_max_deciC(void);}
 namespace {
 uint64_t nowMs() {uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000000;}
 constexpr unsigned kRing=16,kMessage=64;
@@ -35,13 +35,21 @@ class Meizu21BatterySource:public IOPMPowerSource {
     }
 public:
     void apply(const Meizu21Battmgr &b) {
+        const bool usb = b.value[Meizu21BmUsbOnline] != 0;
+        const bool tempOk = !(b.valid & (1u << Meizu21BmTemperature)) ||
+            (b.value[Meizu21BmTemperature] > 0 && b.value[Meizu21BmTemperature] < 4500);
+        const unsigned pct = (unsigned)(b.value[Meizu21BmCapacity] / 100);
         setBatteryInstalled(b.value[Meizu21BmPresent]!=0);
-        setExternalConnected(b.value[Meizu21BmUsbOnline]!=0);
+        setExternalConnected(usb);
+        setExternalChargeCapable(usb && tempOk);
         setIsCharging(b.value[Meizu21BmStatus]==1);
-        setCurrentCapacity((unsigned)(b.value[Meizu21BmCapacity]/100));setMaxCapacity(100);
+        setAtWarnLevel(!usb && pct <= 20u);
+        setAtCriticalLevel(!usb && pct <= 5u);
+        setCurrentCapacity(pct);setMaxCapacity(100);
         const OSSymbol *full=OSSymbol::withCString("FullyCharged");
         if(full){setPSProperty(full,b.value[Meizu21BmStatus]==4?kOSBooleanTrue:kOSBooleanFalse);full->release();}
         optional(b,Meizu21BmVoltage,"Voltage",1000);optional(b,Meizu21BmTemperature,"Temperature",1);
+        optional(b,Meizu21BmTemperature,"VirtualTemperature",1);
         optional(b,Meizu21BmCycles,"CycleCount",1);optional(b,Meizu21BmCharge,"AppleRawCurrentCapacity",1000);
         optional(b,Meizu21BmFull,"AppleRawMaxCapacity",1000);optional(b,Meizu21BmFull,"NominalChargeCapacity",1000);
         optional(b,Meizu21BmDesign,"DesignCapacity",1000);
@@ -73,6 +81,8 @@ class Meizu21BatteryManager:public OSObject {
     Packet ring[kRing];unsigned head=0,count=0,generation=0,handledGeneration=0;
     bool up=false,wasUp=false,faulted=false;
     unsigned disabled=0;
+    uint32_t chgTier=0,lastFccUa=0;
+    bool chgProtect=true;
     uint64_t deadline=0,nextRefresh=0;
     // Capacity plausibility: raw capacity (A), charge/full (B) and a rough voltage curve (C) are compared; a reading that
     // disagrees with the others is not trusted, the first publish needs two agreeing samples, and a big step is held.
@@ -134,9 +144,26 @@ class Meizu21BatteryManager:public OSObject {
                 // a step of more than 15 points since the last publish must repeat before it is believed
                 if(confirm>=3){lastCap=cand;held=0;}else ++held;
             }else {lastCap=cand;held=0;}
-            tmp.value[Meizu21BmCapacity]=lastCap;
+            tmp.value[Meizu21BmCapacity]=(int32_t)meizu21_battery_soc_mapping((uint32_t)(lastCap>0?lastCap:0));
             meizu21_battery_est[3]=why;meizu21_battery_est[5]=0;meizu21_battery_est[6]=held;meizu21_battery_est[7]=confirm;
         }
+        /* Battery & SoC thermal charging protection (opt-out via meizu21_chg_protect=0). */
+        if(chgProtect && bm.value[Meizu21BmUsbOnline] && !bm.active) {
+            const int32_t tValid = (bm.valid & (1u << Meizu21BmTemperature)) ? 1 : 0;
+            const int32_t tCenti = tValid ? bm.value[Meizu21BmTemperature] : 0;
+            const uint32_t maxFcc = (bm.valid & (1u << Meizu21BmChgLimMax)) ? (uint32_t)bm.value[Meizu21BmChgLimMax] : 3000000u;
+            uint32_t nextTier = chgTier;
+            const uint32_t targetUa = meizu21_battmgr_thermal_fcc_ua(chgTier, tCenti, tValid, meizu21_thermal_max_deciC(), maxFcc, &nextTier);
+            if(nextTier != chgTier || targetUa != lastFccUa) {
+                uint8_t setReq[MEIZU21_BM_REQUEST_BYTES];
+                if(meizu21_battmgr_set_charge_limit(setReq, targetUa) && meizu21_adsp_send(channel, setReq, sizeof(setReq)) == 0) {
+                    chgTier = nextTier;lastFccUa = targetUa;
+                    IOLog("MEIZU21 BATTERY CHG: tier=%u fcc=%u mA (batt=%d.%02d C, soc=%d.%d C)\n",
+                          chgTier, targetUa / 1000u, tCenti / 100, (tCenti < 0 ? -tCenti : tCenti) % 100,
+                          meizu21_thermal_max_deciC() / 10, meizu21_thermal_max_deciC() % 10);
+                }
+            }
+        } else if(!bm.value[Meizu21BmUsbOnline]) {chgTier = 0;lastFccUa = 0;}
         if(!source) {
             auto next=new Meizu21BatterySource;
             if(!next)return;
@@ -210,6 +237,7 @@ class Meizu21BatteryManager:public OSObject {
 public:
     bool init() override {return OSObject::init();}
     bool activate() {
+        int cp = 1;PE_parse_boot_argn("meizu21_chg_protect", &cp, sizeof(cp));chgProtect = (cp != 0);
         lock=IOSimpleLockAlloc();loop=IOWorkLoop::workLoop();
         if(!lock || !loop)return false;
         inbox=IOInterruptEventSource::interruptEventSource(this,input);
@@ -222,14 +250,23 @@ public:
         if(!channel)return false;
         meizu21_battery_stats[0]=2;timer->setTimeoutMS(1000);return true;
     }
+    void notifyShutdown() {
+        if(!channel || !wasUp)return;
+        uint8_t msg[MEIZU21_BM_SHUTDOWN_BYTES];
+        if(meizu21_battmgr_shutdown_notify(msg))(void)meizu21_adsp_send(channel,msg,sizeof(msg));
+    }
 };
 OSDefineMetaClassAndStructors(Meizu21BatteryManager,OSObject)
 #include "Meizu21Gpr.inc"
+static Meizu21BatteryManager *gBatteryManager=nullptr;
+extern "C" void meizu21_battery_shutdown_notify(void) {
+    if(gBatteryManager)gBatteryManager->notifyShutdown();
+}
 extern "C" void meizu21_battery_start(void) {
-    static Meizu21BatteryManager *manager=nullptr;if(manager)return;
+    if(gBatteryManager)return;
     meizu21_gpr_start();   // D301: audio framework contact, diagnostics only
-    manager=new Meizu21BatteryManager;
+    gBatteryManager=new Meizu21BatteryManager;
     // Retain once initialized: callbacks registered with transport outlive the
     // startup function. Failure is bounded and reported; no source is published.
-    if(!manager || !manager->init() || !manager->activate())meizu21_battery_stats[0]=-1;
+    if(!gBatteryManager || !gBatteryManager->init() || !gBatteryManager->activate())meizu21_battery_stats[0]=-1;
 }

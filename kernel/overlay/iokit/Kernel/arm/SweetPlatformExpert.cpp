@@ -49,10 +49,12 @@ SweetPlatformExpert::start(IOService *provider)
 
 /* Actual Meizu FDT: arm,psci-1.0, SMC conduit. Terminal requests must
  * not fall through the unimplemented generic PE_halt_restart callback. */
+extern "C" void meizu21_battery_shutdown_notify(void) __attribute__((weak_import));
 int SweetPlatformExpert::haltRestart(unsigned int type) {
  bool off=type==kPEHaltCPU || type==kPEUPSDelayHaltCPU;
  bool reset=type==kPERestartCPU || type==kPEPanicRestartCPU || type==kPEPanicRestartCPUNoCallouts;
  if(!off && !reset)return IODTPlatformExpert::haltRestart(type);
+ if(off && meizu21_battery_shutdown_notify){meizu21_battery_shutdown_notify();IODelay(20000);}
  IOLog("MEIZU POWER: %s via PSCI after OS shutdown notifications\n",off?"SYSTEM_OFF":"SYSTEM_RESET");
  register uint64_t x0 __asm__("x0")=off?0x84000008u:0x84000009u;
  __asm__ volatile("dsb sy\n\tsmc #0\n\tisb" : "+r"(x0) ::
