@@ -17,6 +17,7 @@
 #include <kern/thread.h>
 #include <mach/mach_time.h>
 #include "Meizu21CpuPolicy.h"
+#include "Meizu21PsciIdle.h"
 #include "MeizuMemoryProbe.inc"
 #include "Meizu21SmpGic.h"
 #include "Meizu21Thermal.inc"
@@ -384,5 +385,48 @@ void SweetCPU::free(void) { OSSafeReleaseNULL(cpuName); IOCPU::free(); }
 void SweetCPU::quiesceCPU(void) { panic("MEIZU21 SMP: quiesce unsupported"); }
 void SweetCPU::haltCPU(void) { panic("MEIZU21 SMP: halt/suspend unsupported"); }
 const OSSymbol *SweetCPU::getCPUName(void) { return cpuName; }
-extern "C" void meizu21_cpu_dvfs_start(void) { Meizu21CpuDvfs::start(); }
+static Meizu21PsciInfo gPsciInfo;
+static volatile uint32_t gPsciIdleEnabled;
+static volatile uint64_t gPsciIdleCalls, gPsciIdleFails;
+static uint64_t meizu21SmcCall(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3) {
+  register uint64_t x0 __asm__("x0") = fn;
+  register uint64_t x1 __asm__("x1") = a1;
+  register uint64_t x2 __asm__("x2") = a2;
+  register uint64_t x3 __asm__("x3") = a3;
+  __asm__ volatile("dsb sy\n\tsmc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+      : : "x4","x5","x6","x7","x8","x9","x10","x11","x12","x13",
+          "x14","x15","x16","x17","memory","cc");
+  return x0;
+}
+static void meizu21PsciProbe(void) {
+  if (meizuCpuQemu()) return;
+  const uint32_t ver = (uint32_t)meizu21SmcCall(MEIZU21_PSCI_VERSION, 0, 0, 0);
+  const int32_t feat = (int32_t)meizu21SmcCall(MEIZU21_PSCI_FEATURES, MEIZU21_PSCI_CPU_SUSPEND_64, 0, 0);
+  meizu21PsciDecode(ver, feat, &gPsciInfo);
+  int req = 0;
+  PE_parse_boot_argn("meizu21_psci_idle", &req, sizeof(req));
+  if (req == 1 && gPsciInfo.hasSuspend) __atomic_store_n(&gPsciIdleEnabled, 1u, __ATOMIC_RELEASE);
+  IOLog("MEIZU21 PSCI: ver=%u.%u suspend-feat=0x%x ext=%u os-init=%u standby-idle=%u (opt-in boot-arg meizu21_psci_idle=1)\n",
+        ver >> 16, ver & 0xffffu, (unsigned)feat, gPsciInfo.extendedStateId ? 1u : 0u,
+        gPsciInfo.osInitiated ? 1u : 0u, __atomic_load_n(&gPsciIdleEnabled, __ATOMIC_ACQUIRE));
+}
+/* Safe retention standby (StateType=0): preserves EL1 state and local timer;
+ * shortcut: retention standby only, upgrade to M2461 rail-pc 0x40000004 once EL1 save/restore + broadcast timer are wired. */
+extern "C" void meizu21_psci_standby_wfi(void) {
+  if (!__atomic_load_n(&gPsciIdleEnabled, __ATOMIC_ACQUIRE) ||
+      !__atomic_load_n(&meizu21_display_off, __ATOMIC_RELAXED)) {
+    __asm__ volatile("wfi");
+    return;
+  }
+  const uint32_t state = meizu21PsciStandbyParam(&gPsciInfo);
+  if (!state) { __asm__ volatile("wfi"); return; }
+  const int64_t rc = (int64_t)meizu21SmcCall(MEIZU21_PSCI_CPU_SUSPEND_64, state, 0, 0);
+  __atomic_fetch_add(&gPsciIdleCalls, 1ULL, __ATOMIC_RELAXED);
+  if (rc != 0) {
+    __atomic_fetch_add(&gPsciIdleFails, 1ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&gPsciIdleEnabled, 0u, __ATOMIC_RELEASE);
+    __asm__ volatile("wfi");
+  }
+}
+extern "C" void meizu21_cpu_dvfs_start(void) { meizu21PsciProbe(); Meizu21CpuDvfs::start(); }
 #endif

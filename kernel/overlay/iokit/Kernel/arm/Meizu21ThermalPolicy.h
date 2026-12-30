@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent
- * TSENS v2 format: Linux drivers/thermal/qcom/tsens-v2.c. The step-wise
- * cooling approach also appears in data-a-live/wsl/pandora_cpu.c.
- * Thresholds here are houji policy, not SM8850 sensor addresses/trips.
+ * TSENS v2 format: Linux drivers/thermal/qcom/tsens-v2.c.
+ * Sensor banks, assignments, and trips verified against Meizu 21 (M2461)
+ * Flyme 12.6 runtime DTS (a934734/meizu21-kernel dt/m2461-flyme12.6-v2.dts).
  */
 #ifndef MEIZU21_THERMAL_POLICY_H
 #define MEIZU21_THERMAL_POLICY_H
@@ -32,12 +32,12 @@ static bool meizu21TsensRead(Read read, Clock now, Pause pause, uint64_t deadlin
         pause();
     }
 }
-/* Called at 100 ms intervals. Invalid/missing sensors immediately select
- * the lowest factory OPP. A cool first valid sample admits the full range.
- * Above the trip remove one OPP per sample; below trip-5 C restore at most
- * one OPP per second. At 110 C use the lowest OPP immediately. */
-static inline unsigned meizu21ThermalChoose(Meizu21ThermalPolicy *p,
-    unsigned levels, bool valid, int deciC, int trip) {
+/* Called at 100 ms active (1000 ms screen-off) intervals. Invalid/missing sensors
+ * immediately select the lowest factory OPP. A cool first valid sample admits the
+ * full range. Above trip remove one OPP per sample; below trip-hyst restore at most
+ * one OPP per 10 cool samples. At emergency (108 C CPU, 115 C GPU/DDR) drop to lowest OPP. */
+static inline unsigned meizu21ThermalChooseEx(Meizu21ThermalPolicy *p,
+    unsigned levels, bool valid, int deciC, int trip, int hyst, int emergency) {
     if (!p || !levels) return 0;
     if (!valid) { p->cap=1; p->cool=0; p->limited=true; return 1; }
     if (!p->ready) {
@@ -46,11 +46,15 @@ static inline unsigned meizu21ThermalChoose(Meizu21ThermalPolicy *p,
     }
     if (!p->cap) p->cap=1;
     if (p->cap>levels) p->cap=levels;
-    if (deciC>=1100) { p->cap=1; p->cool=0; }
+    if (deciC>=emergency) { p->cap=1; p->cool=0; }
     else if (deciC>=trip) { if(p->cap>1)--p->cap; p->cool=0; }
-    else if (deciC<trip-50) {
+    else if (deciC<trip-hyst) {
         if (++p->cool>=10) { if(p->cap<levels)++p->cap; p->cool=0; }
     } else p->cool=0;
     return p->cap;
+}
+static inline unsigned meizu21ThermalChoose(Meizu21ThermalPolicy *p,
+    unsigned levels, bool valid, int deciC, int trip) {
+    return meizu21ThermalChooseEx(p, levels, valid, deciC, trip, 50, 1080);
 }
 #endif

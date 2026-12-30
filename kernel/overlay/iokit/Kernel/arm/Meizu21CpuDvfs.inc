@@ -4,10 +4,11 @@
  * Four domains and caps are THIS phone's FDT + recovery cpufreq inventory.
  */
 #include <IOKit/IOMemoryDescriptor.h>
-extern "C" {volatile uint32_t meizu21_dvfs_frame_pct=50;volatile uint32_t meizu21_cpu_busy_permille[2];} /* [0] busiest core, [1] mean of 8 */
+extern "C" {volatile uint32_t meizu21_dvfs_frame_pct=50;volatile uint32_t meizu21_dvfs_touch_cap_pct=80;volatile uint32_t meizu21_cpu_busy_permille[2];} /* [0] busiest core, [1] mean of 8 */
 #include "Meizu21DvfsPolicy.h"
 extern "C" uint64_t meizu21_cpu_idle_mach(int);
 extern "C" uint64_t meizu21_gpu_submit_activity(void);
+extern "C" unsigned meizu21_thermal_ddr_cap(void);
 extern "C" volatile uint32_t meizu21_display_off;extern "C" uint64_t meizu21_off_since_ms(void);
 extern "C" volatile uint64_t meizu21_off_stat[12];
 extern "C" volatile uint64_t meizu21_off_core[8];
@@ -45,6 +46,8 @@ struct Domain {
  unsigned n,cur,low,load,changes,readback,bad,initial;uint32_t state;
 };
 static Domain d[domains];
+static Domain l3;
+static bool l3Ok;
 static bool started;
 static unsigned enabled;
 struct History {
@@ -86,6 +89,28 @@ static bool vote(unsigned id,unsigned at){
  __asm__ volatile("dsb sy" ::: "memory");
  for(unsigned c=0;c<n;c++)if(read(w,0x320+c*4)!=w.index[at])return false;
  w.cur=at;++w.changes;return true;
+}
+/* SM8650 EPSS L3 cache frequency domain at 0x17d90000 (vote register 0x90, LUT at 0x100). */
+static void initL3(void){
+ auto*m=IODeviceMemory::withRange(0x17d90000ULL,0x1000);
+ l3.map=m?m->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;if(m)m->release();
+ l3.va=l3.map?l3.map->getVirtualAddress():0;
+ if(!l3.va || !(read(l3,0)&1))return;
+ uint32_t prev=0;
+ for(unsigned i=0;i<rows;i++){
+  uint32_t raw=read(l3,0x100+i*4),khz=(raw>>30)?(raw&255)*19200:300000;
+  if(i && khz==prev)break;
+  if(i && khz<prev)return;
+  prev=khz;l3.khz[l3.n]=khz;l3.index[l3.n++]=i;
+ }
+ if(l3.n>=2){l3Ok=true;l3.cur=l3.n-1;IOLog("MEIZU21 L3 DVFS INIT: rows=%u min-kHz=%u max-kHz=%u\n",l3.n,l3.khz[0],l3.khz[l3.n-1]);}
+}
+static void voteL3(unsigned at){
+ if(!l3Ok || at>=l3.n || at==l3.cur)return;
+ *(volatile uint32_t*)(l3.va+0x90)=l3.index[at];
+ __asm__ volatile("dsb sy" ::: "memory");
+ if((read(l3,0x90)&0xffu)!=l3.index[at]){l3Ok=false;IOLog("MEIZU21 L3 DVFS FAIL: readback mismatch, disabled\n");return;}
+ l3.cur=at;++l3.changes;
 }
 /* D285: the three kernel threads that used the most CPU since the previous report */
 extern "C" {extern uint64_t meizu21_smp_timer_irqs[8],meizu21_smp_ipi_irqs[8],meizu21_irq_spi[8],meizu21_irq_ticks[8];extern uint32_t meizu21_spi_hist[1024];}
@@ -148,7 +173,7 @@ static void worker(void*,wait_result_t){
  nanoseconds_to_absolutetime(300000000,&frameTicks);
  for(unsigned c=0;c<8;c++)idle[c]=meizu21_cpu_idle_mach(c);
  for(;;){
-  IOSleep(__atomic_load_n(&meizu21_display_off,__ATOMIC_RELAXED)?100:20);uint64_t now=mach_absolute_time(),dt=now-last;last=now;
+  IOSleep(__atomic_load_n(&meizu21_display_off,__ATOMIC_RELAXED)?500:20);uint64_t now=mach_absolute_time(),dt=now-last;last=now;
   if(!dt)continue;unsigned busy[4]={};uint64_t dtNs=0;absolutetime_to_nanoseconds(dt,&dtNs);uint64_t us=dtNs/1000;
   sumUs+=us;if(us>maxTickUs)maxTickUs=us;
   uint64_t nextSubmits=meizu21_gpu_submit_activity();recent=((recent<<1)|(nextSubmits!=submits))&15;submits=nextSubmits;
@@ -178,11 +203,27 @@ static void worker(void*,wait_result_t){
    if(w.load>=500 && state && uint64_t(state)*5<uint64_t(w.khz[w.cur])*4)++throttled[id];
    unsigned floor=meizu21DvfsInteractiveFloor(w.khz,w.n,w.load,id!=0,boosted,framing,&quiet[id]);
    unsigned at=meizu21DvfsChoose(w.khz,w.n,w.cur,w.load,floor,&w.low);
+   /* Cap touch-only boost spikes on performance domains when actual CPU load is moderate (<75%). */
+   if(id!=0 && boosted && w.load<750 && meizu21_dvfs_touch_cap_pct<100){
+    unsigned tcap=0;while(tcap+1<w.n && (uint64_t)w.khz[tcap+1]*100<=(uint64_t)w.khz[w.n-1]*meizu21_dvfs_touch_cap_pct)++tcap;
+    if(at>tcap)at=tcap;
+   }
    unsigned thermal=meizu21_thermal_cpu_cap(id);if(!thermal)thermal=1;
    if(at>=thermal){at=thermal-1;w.low=0;}
    if(screenOff){at=0;w.low=0;} /* screen off: lowest frequency of every domain */
    if(at!=w.cur && !vote(id,at)){w.bad=1;IOLog("MEIZU21 CPU DVFS FAIL: domain=%u request/readback mismatch; domain writes disabled\n",id);}
    w.readback=read(w,0x320);w.state=read(w,0x20);
+  }
+  if(l3Ok){
+   const unsigned ddrCap=meizu21_thermal_ddr_cap();
+   unsigned l3At=0;
+   if(!screenOff){
+    if(coreMax>=750 || framing)l3At=l3.n-1;
+    else if(boosted || coreMax>=300)l3At=l3.n/2;
+    else l3At=l3.n>3?1:0;
+    if(ddrCap<4u){const unsigned lim=(l3.n*ddrCap)/4u;if(l3At>=lim)l3At=lim?lim-1:0;}
+   }
+   voteL3(l3At);
   }
   uint64_t ns=0;absolutetime_to_nanoseconds(now-report,&ns);
   if(ns>=5000000000ULL && !(screenOff && meizu21_off_since_ms()>10000)){report=now; /* D442 */
@@ -228,8 +269,10 @@ static void worker(void*,wait_result_t){
 static void start(){
  if(started)return;started=true;PE_parse_boot_argn("meizu21_dvfs",&enabled,sizeof(enabled));
  {int cf=50;if(PE_parse_boot_argn("m21cf",&cf,sizeof(cf)) && cf>=20 && cf<=100)meizu21_dvfs_frame_pct=(uint32_t)cf;}
+ {int tc=80;if(PE_parse_boot_argn("m21tcap",&tc,sizeof(tc)) && tc>=40 && tc<=100)meizu21_dvfs_touch_cap_pct=(uint32_t)tc;}
  if(!(enabled&1))return;
  for(unsigned id=0;id<domains;id++)if(!init(id)){IOLog("MEIZU21 CPU DVFS: domain=%u factory validation refused; no frequency writes\n",id);return;}
+ initL3();
  for(unsigned id=0;id<domains;id++)meizu21_thermal_cpu_levels(id,d[id].n);
  meizu21_thermal_start();
  for(unsigned id=0;id<domains;id++)if(!vote(id,0)){IOLog("MEIZU21 CPU DVFS: initial readback refused domain=%u\n",id);return;}
