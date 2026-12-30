@@ -2,7 +2,8 @@
 // Speaker amplifiers (2 x Cirrus CS35L4x, DEVID 0x35a42; device tree: i2c@888000 = QUP SE10, SDA GPIO8, SCL GPIO9, addresses 0x40 RCV and 0x41 SPK, reset GPIO164
 // of the SPK amplifier) over bit-banged I2C like the haptic chip (D302 showed both answer after a reset pulse), and the secondary MI2S pins that carry
 // the audio to them (device tree fm_i2s1_pinctrl: GPIO121 SCK, GPIO122 SD0, GPIO123 WS, GPIO124 SD1, TLMM function 1 on each).
-// Called from the GPR worker (Meizu21Gpr.inc). Registers and the clock setup follow Linux sound/soc/codecs/cs35l41(-lib).c.
+// Called from the GPR worker (Meizu21Gpr.inc). Registers and the clock setup follow Meizu 21 kernel cs35l43.c/.h.
+#include "Meizu21Cs35l43Policy.h"
 static struct {uintptr_t pin[3];OSSharedPtr<IOMemoryMap> map[3];uint32_t orig[3],origIo[3],run[3];bool mapped,resetDone;} ap;
 static struct {uintptr_t pin[4];OSSharedPtr<IOMemoryMap> map[4];uint32_t orig[4];bool mapped;} mi;
 static int apWaitChannel;
@@ -97,7 +98,10 @@ extern "C" int meizu21_amp_pll_probe(unsigned addr,unsigned code,uint32_t out[4]
 // patch is these two registers.
 static int apInit(uint8_t a,unsigned *nwr){
   int e=apWrite32(a,0x7404,0x11330000);if(!e)e=apWrite32(a,0x3850,0x50000802);
-  if(nwr)*nwr=2;
+  /* Match stock cs35l43_probe / cs35l43_set_pdata: DC input watchdog + SDOUT Hi-Z. */
+  if(!e)e=apUpdate(a,MEIZU21_CS35L43_REG_ALIVE_DCIN_WD,0x7Fu,0x03u);
+  if(!e)e=apUpdate(a,MEIZU21_CS35L43_REG_ASP_CONTROL3,0x03u,0x03u);
+  if(nwr)*nwr=4;
   return e;
 }
 static int apConfig(uint8_t a);
@@ -108,11 +112,13 @@ extern "C" int meizu21_amp_bits;
 int meizu21_amp_bits=16;
 static int apConfig(uint8_t a){
   const bool w32=(meizu21_amp_bits==32);
-  int e=apUpdate(a,0x2C0C,0x1F,3);                         // GLOBAL_FS 48 kHz
-  if(!e)e=apWrite32(a,0x2D10,w32?0x0003C024:0x00073047);   // TST_FS_MON0: windows of the bit clock (D430, stock cs35l43_fs_mon: 3.072 MHz 36/60, 1.536 MHz 71/115)
-  if(!e)e=apUpdate(a,0x4808,0x0700,0x0200);                // I2S
-  if(!e)e=apUpdate(a,0x4808,0xFF000000,(w32?32u:16u)<<24); // receive slot width
-  if(!e)e=apUpdate(a,0x4840,0x3F,w32?24:16);               // SP_RX_WL: data bits in the slot (cs35l41_hda: 32-bit slots, 24 data bits)
+  const uint32_t slotBits=w32?32u:16u,wl=w32?24u:16u;
+  int e=apUpdate(a,0x2C0C,0x1F,3);                                        // GLOBAL_FS 48 kHz
+  if(!e)e=apWrite32(a,0x2D10,w32?0x0003C024:0x00073047);                  // TST_FS_MON0: stock cs35l43_fs_mon (3.072 MHz 36/60, 1.536 MHz 71/115)
+  if(!e)e=apWrite32(a,MEIZU21_CS35L43_REG_ASP_CONTROL2,meizu21Cs35l43AspControl2(slotBits)); // I2S consumer, symmetric RX/TX slot width
+  if(!e)e=apUpdate(a,MEIZU21_CS35L43_REG_ASP_DATA_CTRL5,0x3F,wl);         // ASP_RX_WL (24 in 32-bit slot, 16 in 16-bit)
+  if(!e)e=apUpdate(a,MEIZU21_CS35L43_REG_ASP_DATA_CTRL1,0x3F,wl);         // ASP_TX_WL
+  if(!e)e=apWrite32(a,MEIZU21_CS35L43_REG_ASP_FRAME_CTRL5,MEIZU21_CS35L43_ASP_RX_SLOTS_STEREO); // ASPRX1=slot0 (L), ASPRX2=slot1 (R)
   return e;
 }
 static int apPllOn(uint8_t a,unsigned code){
@@ -333,7 +339,16 @@ static int apFwOne(uint8_t a,unsigned k,const uint8_t *bin,uint32_t binsz,const 
   for(unsigned i=0;!e && i<100;i++){apWait(3);if(apRead32(a,(apMbBase+0x04),&sts))continue;sts&=0xffffff;if(sts<=2){run=0;break;}}
   int ri=0;uint32_t rsts=0;
   int pz=0;uint32_t psts=0;
-  if(!e && !run){apQueue(a,"after start",true);apWakeup(a,"after start");ri=apOpB(a,0x13000,0x02000003,50);if(!ri)pz=apOpB(a,0x13000,0x0B000002,50);}   // Android: PREVENT_AUTO_HIBERNATE, then AUDIO_PAUSE
+  if(!e && !run){
+    apQueue(a,"after start",true);apWakeup(a,"after start");
+    ri=apOpB(a,0x13000,MEIZU21_CS35L43_MBOX_PREVENT_HIB,50);
+    /* Match stock cs35l43_dsp_audio_ev: apply speaker Re calibration (CAL_R_SEL) and ALLOW_ACT_BOOT before first play. */
+    if(!ri){
+      apCtlW(a,k,MEIZU21_CS35L43_ALG_PROTECT_LITE,MEIZU21_CS35L43_XM_CAL_R_SEL,MEIZU21_CS35L43_DEFAULT_CALR);
+      apCtlW(a,k,MEIZU21_CS35L43_ALG_AUDIO_SYS_EXT,MEIZU21_CS35L43_XM_ALLOW_ACT_BOOT,1u);
+      pz=apOpB(a,0x13000,MEIZU21_CS35L43_MBOX_AUDIO_PAUSE,50);
+    }
+  }
   if(!e){apFwLook(a,ri?"reinit failed":pz?"pause failed":"paused");}
   if(!e && !run && (ri||pz))apMailDiscover(a);
   if(!e && !run)apFwState[k]=1;
@@ -405,8 +420,7 @@ static int apPlayDsp(uint8_t a,bool on,uint32_t *o){
     static const uint32_t rx[6]={0x08,0x09,0x29,0x19,0x18,0x28};   // ASPRX1, ASPRX2, then Android's cs35l43_dsp_init: VBSTMON, IMON, VMON, VPMON
     for(unsigned i=0;!e && i<6;i++)e=apWrite32(a,0x4C40+4*i,rx[i]);
     if(!e)e=apWrite32(a,0x4800,0x30000);                   // ASP RX1 + RX2
-    if(!e)e=apWrite32(a,0x6000,0x8000);                    // digital volume 0 dB, PCM high-pass on
-    if(!e)e=apWrite32(a,0x2024,0);                         // unmute
+    if(!e)e=apWrite32(a,MEIZU21_CS35L43_REG_AMP_CTRL,MEIZU21_CS35L43_AMP_CTRL_UNMUTE); // digital volume 0 dB, PCM high-pass on (0x2024 is GLOBAL_SYNC, not mute)
     if(!e)e=apUpdate(a,0x2018,0x3330,0x3320);              // D368: VMON, IMON, VPMON (bit 8), VBSTMON (bit 9), boost
     if(!e){uint32_t p2=0;(void)apRead32(a,0x2018,&p2);IOLog("MEIZU AMP PWR2 %02x: %08x (monitors VPMON/VBSTMON on)\n",a,p2);}
     apFwLook(a,"configured");
@@ -424,16 +438,16 @@ static int apPlayDsp(uint8_t a,bool on,uint32_t *o){
     apWait(30);apFwLook(a,rs?"0 firmware not running":"0 firmware running");
     if(meizu21_amp_bypass){rs=-90;IOLog("MEIZU AMP %02x: D429 amp bypass asked: DAC from ASP RX1, low gain\n",a);}
     const unsigned k=a&1;if(!rs)apFwState[k]=0;
-    if(!e)e=apWrite32(a,0x4C00,rs?0x08:0x36);              // D366: DAC_PCM1 source: DSP1TX1 is 0x36 on this chip (Android tx_input_values, and the reset default), 0x32 is not a source; ASPRX1 when bypassed
-    if(!e){uint32_t vp=(5u<<21)|(3u<<19)|6u;(void)apUpdate(a,0x6404,0xFFFFFF,vp);(void)apUpdate(a,0x201c,0x1000,0x1000);}   // D367: VPBR (battery brown-out limiter) as in the device tree
-    if(!e)e=apUpdate(a,0x6C04,0x3E0,(rs?3u:17u)<<5);       // D367: PCM gain 17 (17.5 dB) as Android with the protection (D366 cleared the short flag that tripped D365), 3 without it
+    if(!e)e=apWrite32(a,MEIZU21_CS35L43_REG_DACPCM1_INPUT,rs?meizu21Cs35l43BypassSrc(a):MEIZU21_CS35L43_SRC_DSP_TX5);
+    if(!e){(void)apUpdate(a,MEIZU21_CS35L43_REG_VPBR_CONFIG,0xFFFFFFu,meizu21Cs35l43M2461Vpbr());(void)apUpdate(a,MEIZU21_CS35L43_REG_BLOCK_ENABLES2,0x1000u,0x1000u);} // M2461 DTS VPBR
+    if(!e)e=apUpdate(a,MEIZU21_CS35L43_REG_AMP_GAIN,0x7E0u,meizu21Cs35l43GainVal(rs?6u:17u)); // ZC enabled: 17.5 dB protected, safe bypass gain otherwise
     if(!e)e=apUpdate(a,0x2018,1,1);                        // AMP_EN
-    if(!e && !rs){                                          // D367: a gain that trips the short flag drops back to 8 and retries
+    if(!e && !rs){                                          // Check real CS35L43 fault bits (not bit 31 = DSP_VIRTUAL2_MBOX_WR_EINT1)
       uint32_t g1=0;apWait(40);(void)apRead32(a,0x10010,&g1);
       IOLog("MEIZU AMP GAIN %02x: 17.5 dB, IRQ1_STATUS1 %08x\n",a,g1);
-      if(g1&0x80000000u){
+      if(meizu21Cs35l43HasRealFault(g1)){
         (void)apWrite32(a,0x10010,g1);(void)apWrite32(a,0x2034,0);(void)apUpdate(a,0x2034,0x7E,0x7E);(void)apUpdate(a,0x2034,0x7E,0);
-        (void)apUpdate(a,0x6C04,0x3E0,8u<<5);apWait(40);(void)apRead32(a,0x10010,&g1);
+        (void)apUpdate(a,MEIZU21_CS35L43_REG_AMP_GAIN,0x7E0u,meizu21Cs35l43GainVal(8u));apWait(40);(void)apRead32(a,0x10010,&g1);
         IOLog("MEIZU AMP GAIN %02x: tripped, back to 8.5 dB, IRQ1_STATUS1 %08x\n",a,g1);
       }
     }
@@ -442,17 +456,17 @@ static int apPlayDsp(uint8_t a,bool on,uint32_t *o){
       for(unsigned t=0;t<3;t++){
         apWait(40);(void)apRead32(a,0x10010,&s1);
         IOLog("MEIZU AMP SAFE %02x try %u: IRQ1_STATUS1 %08x pwr2 %08x\n",a,t,s1,0u);
-        if(!(s1&0x80000000u))break;
+        if(!meizu21Cs35l43HasRealFault(s1))break;
         (void)apWrite32(a,0x10010,s1);(void)apWrite32(a,0x2034,0);(void)apUpdate(a,0x2034,0x7E,0x7E);(void)apUpdate(a,0x2034,0x7E,0);
       }
-      if(s1&0x80000000u){rs=-70;IOLog("MEIZU AMP SAFE %02x: the amplifier stays in safe mode (short flag), this stream falls back\n",a);}
+      if(meizu21Cs35l43HasRealFault(s1)){rs=-70;IOLog("MEIZU AMP SAFE %02x: amplifier fault persists (%08x), falling back\n",a,s1);}
     }
     if(o){o[0]=(uint32_t)rs;o[1]=st;o[4]=st0;(void)apRead32(a,0x10010,&o[2]);(void)apRead32(a,0x10014,&o[3]);}
   }else{
-    uint32_t st=0;const int pz=apFwState[a&1]==0?apMboxT(a,1,1,&st,100):0;   // PAUSE a running firmware
+    uint32_t st=0;const int pz=apFwState[a&1]==0?apOpB(a,0x13000,MEIZU21_CS35L43_MBOX_AUDIO_PAUSE,50):0;
     apFwLook(a,pz?"pause refused":"paused");
     if(!pz && apFwState[a&1]==0)apFwState[a&1]=1;
-    (void)apWrite32(a,0x2024,1);
+    (void)apWrite32(a,MEIZU21_CS35L43_REG_AMP_CTRL,MEIZU21_CS35L43_AMP_CTRL_MUTE);
     (void)apUpdate(a,0x2018,0x3031,0);
     e=apUpdate(a,0x2014,1,0);
     apWait(5);
@@ -492,9 +506,9 @@ extern "C" int meizu21_amp_play(unsigned on){
       if(!e)e=apPllOn(a,0x1B);
       if(!e)e=apUpdate(a,0x3808,0x7F,0x40);
       if(!e)e=apUpdate(a,0x4800,0x30000,0x30000);          // ASP RX1 and RX2 on
-      if(!e)e=apUpdate(a,0x4C00,0x7F,0x08);                // DAC_PCM1 source = ASP RX1
-      if(!e)e=apUpdate(a,0x6C04,0x3E0,3u<<5);              // D349: PCM gain 3 (about 3.5 dB; the lowest, 0.5 dB, was too quiet)
-      if(!e)e=apWrite32(a,0x2024,0);                       // unmute
+      if(!e)e=apUpdate(a,MEIZU21_CS35L43_REG_DACPCM1_INPUT,0x7F,meizu21Cs35l43BypassSrc(a)); // 0x40 RCV=L, 0x41 SPK=R
+      if(!e)e=apUpdate(a,MEIZU21_CS35L43_REG_AMP_GAIN,0x7E0u,meizu21Cs35l43GainVal(6u));     // ZC enabled safe bypass gain
+      if(!e)e=apWrite32(a,MEIZU21_CS35L43_REG_AMP_CTRL,MEIZU21_CS35L43_AMP_CTRL_UNMUTE);
       if(!e)e=apUpdate(a,0x2018,0x31,0x21);                // BST_EN = 2, AMP_EN
       if(!e)apKey(a,0x000F1AA0);
       if(!e)e=apUpdate(a,0x2014,1,1);                      // GLOBAL_EN
@@ -505,7 +519,7 @@ extern "C" int meizu21_amp_play(unsigned on){
       if(!e)e=apRead32(a,0x2018,&pw2);
       IOLog("MEIZU AMP play on %02x: err %d status1-3 %08x %08x %08x pwr2 %08x\n",addr,e,s1,s2,s3,pw2);
     }else{
-      (void)apWrite32(a,0x2024,1);
+      (void)apWrite32(a,MEIZU21_CS35L43_REG_AMP_CTRL,MEIZU21_CS35L43_AMP_CTRL_MUTE);
       e=apUpdate(a,0x2014,1,0);
       apWait(10);
       (void)apUpdate(a,0x2018,0x31,0);
@@ -651,7 +665,7 @@ static struct {
   IOBufferMemoryDescriptor *tab,*buf;uint8_t *tabV,*bufV;uint64_t tabP,bufP,iova;uintptr_t S;unsigned pages,banks[3],nbanks,l3,faults;bool on;uint32_t bytes;
 } au;
 static OSSharedPtr<IOMemoryMap> auKeep;
-enum {AU_TAB_PAGES=16,AU_BUF_BYTES=65536};
+enum {AU_TAB_PAGES=16,AU_BUF_BYTES=98304}; // 64 KiB speaker playback (0x0..0xFFFF) + 32 KiB DMIC capture (0x10000..0x17FFF)
 static unsigned auCb(unsigned b,unsigned o){return (au.pages+b)*4096u+o;}
 static bool auMapPage(uint64_t iova,uint64_t pa){
   volatile uint64_t *l2=(volatile uint64_t*)(au.tabV+4096u*(1+(unsigned)(iova>>30)))+((iova>>21)&511);
@@ -741,6 +755,35 @@ extern "C" int meizu21_au_clear_gfie(void){
 extern "C" int meizu21_audio_buffer(uint64_t *iova,uint8_t **va,uint32_t *bytes){
   const char *e=auSetup();if(e){IOLog("MEIZU SMMU AUDIO: %s\n",e);return -1;}
   *iova=au.iova;*va=au.bufV;*bytes=au.bytes;return 0;
+}
+/* M2461 DMIC hardware bring-up (dt/m2461-flyme12.6-v2.dts):
+ *   audio_va_micbias fixed GPIO regulator = TLMM GPIO 2 (0x0f102000), active-high
+ *   lpi_pinctrl@06E80000: dmic23_clk = LPI GPIO 8, dmic23_data = LPI GPIO 9 (func 1)
+ *   va-macro@06D44000: fs-gen & DMIC2/3 mux enable */
+static struct {OSSharedPtr<IOMemoryMap> biasMap,lpiMap,vaMap;uintptr_t bias,lpi,va;bool mapped;} dmicHw;
+extern "C" int meizu21_dmic_hw(int on){
+  if(!dmicHw.mapped){
+    dmicHw.bias=mapPhys(0x0f100000ULL+2u*0x1000u,0x1000u,dmicHw.biasMap);
+    dmicHw.lpi=mapPhys(0x06e80000ULL,0x10000u,dmicHw.lpiMap);
+    dmicHw.va=mapPhys(0x06d44000ULL,0x1000u,dmicHw.vaMap);
+    if(!dmicHw.bias||!dmicHw.lpi||!dmicHw.va)return -1;
+    dmicHw.mapped=true;
+  }
+  if(on){
+    apWr(dmicHw.bias,0u,(1u<<9)|(2u<<6));
+    apWr(dmicHw.bias,4u,2u);
+    apWait(5);
+    apWr(dmicHw.lpi,8u*0x1000u,(1u<<2)|(3u<<6));
+    apWr(dmicHw.lpi,9u*0x1000u,(1u<<2)|(3u<<6)|1u);
+    apWr(dmicHw.va,0x00u,apRd(dmicHw.va,0x00u)|1u);
+    apWr(dmicHw.va,0x04u,(apRd(dmicHw.va,0x04u)|3u)&~2u);
+    apWr(dmicHw.va,0x80u,apRd(dmicHw.va,0x80u)|2u);
+    for(uint32_t r=0xd0u;r<=0xd8u;r+=4u)apWr(dmicHw.va,r,(apRd(dmicHw.va,r)&~0xeeu)|0xccu);
+    apWr(dmicHw.va,0x08u,(apRd(dmicHw.va,0x08u)|3u)&~2u);
+  }else{
+    apWr(dmicHw.bias,4u,0u);
+  }
+  return 0;
 }
 extern "C" void meizu21_audio_smmu_poll(const char *when){auFaults(when);}
 static void smmuLook(void *, wait_result_t){
