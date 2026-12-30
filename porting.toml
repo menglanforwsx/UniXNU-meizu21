@@ -48,12 +48,13 @@ paths = ["kernel/overlay/pexpert/arm/Meizu21SmpGic.*", "kernel/overlay/osfmk/arm
 inputs = ["SM8650 GICv3, ARM generic timer, eight cores in three clusters, EPSS frequency domains."]
 configuration = ["Eight CPUs online; powergate_latency = 30000 ns; EPSS governor with a touch boost."]
 procedure = ["Boot and read the per-CPU interrupt statistics (MEIZU21 IRQ) on the USB serial log."]
-findings = ["With powergate_latency unset, cpu_idle_latency was 0 and ml_delay_should_spin() always false, so every IODelay became a timer plus a block: about 157000 timer interrupts per 5 s on CPU2 (D285). Setting it fixed the storm (D286).", "Short delays then spun with WFE, but CPU1-7 had no timer event stream (CNTKCTL=0) and WFE could stall; machine_delay_until now yields and polls the counter (D287).", "CPU idle is WFI only; no PSCI CPU_SUSPEND is used."]
+findings = ["With powergate_latency unset, cpu_idle_latency was 0 and ml_delay_should_spin() always false, so every IODelay became a timer plus a block: about 157000 timer interrupts per 5 s on CPU2 (D285). Setting it fixed the storm (D286).", "Short delays then spun with WFE, but CPU1-7 had no timer event stream (CNTKCTL=0) and WFE could stall; machine_delay_until now yields and polls the counter (D287).", "M2461 Flyme 12.6 DTS verified all 44 TSENS zones (adding DDR 90 C trip and CPUSS monitoring + SROT enable-mask check), SM8650 EPSS L3 scaling (0x17d90000), screen-off polling slowdown (1000 ms thermal / 500 ms DVFS), and opt-in PSCI CPU_SUSPEND retention probe (meizu21_psci_idle=1) — host-verified, pending device test."]
 completion = ["8/8 CPUs online; timer interrupt rate about 1.1-1.4 k/s with the screen off."]
-limits = ["No CPU power collapse; thermal sensor assignment and limits are borrowed from another board."]
-next_action = ["Implement PSCI CPU_SUSPEND for idle and replace the thermal data with this board's stock values."]
+limits = ["Full PSCI powerdown (M2461 rail-pc 0x40000004) requires EL1 context save/restore and broadcast timer; retention standby is opt-in pending device check."]
+next_action = ["Boot with meizu21_psci_idle=1 and measure standby junction temp and off-USB drain."]
 evidence = [
   { kind = "source", reference = "docs/fixes.md", result = "Timer storm and WFE stall analysis." },
+  { kind = "host-test", reference = "board/checks/meizu21_kernel_drivers_test.cpp", result = "Host ASan/UBSan test of M2461 TSENS DDR/CPU/GPU policy and PSCI feature decode." },
 ]
 
 [[area]]
@@ -145,10 +146,10 @@ paths = ["external/Ath12kWifi.patch", "board/build-ath12k-module.sh", "board/bui
 inputs = ["WCN7850 over PCIe (Wi-Fi) and GENI UART (Bluetooth); linux-firmware WCN7850 files."]
 configuration = ["Ath12kWifi linked into the kernel as one module; wpa_supplicant 2.12 for iOS 16.5 started by process 1.", "Bluetooth UART at 3 Mbps; Skywalk kpipe UART nexus for bluetoothd."]
 procedure = ["Join from Settings or serial 'join \"ssid\" password' (never echoed or logged)."]
-findings = ["A hand-written driver reached WMI READY, scan completion and the HTT handshake yet received 0 frames; the Ath12kWifi port scanned 27-35 networks at its first run (D192).", "After 11d set CN, ath12k_regd_update used only 6 GHz rules for the high band of a 6 GHz-capable chip, leaving 2402-2482 MHz; counting the 5 GHz rules restored 5 GHz (D401).", "BlueTool runs its override scripts only for ReleaseType Vendor/Internal; a kernel redirect of SystemVersion.plist for BlueTool and bluetoothd works, a union over CoreServices hangs the boot (D263/D264)."]
+findings = ["A hand-written driver reached WMI READY, scan completion and the HTT handshake yet received 0 frames; the Ath12kWifi port scanned 27-35 networks at its first run (D192).", "After 11d set CN, ath12k_regd_update used only 6 GHz rules for the high band of a 6 GHz-capable chip, leaving 2402-2482 MHz; counting the 5 GHz rules restored 5 GHz (D401).", "BlueTool runs its override scripts only for ReleaseType Vendor/Internal; a kernel redirect of SystemVersion.plist for BlueTool and bluetoothd works, a union over CoreServices hangs the boot (D263/D264).", "Process 1 (MeizuApfsInit.c) now seeds com.apple.purplebuddy.plist (SetupDone=true, O_EXCL) and ensures /private/var/preferences permissions so SetupAssistant/wifid do not filter non-managed known networks — pending device verification."]
 completion = ["Scan, WPA2, DHCP, DNS and browsing; bluetoothd up, headset A2DP playback."]
-limits = ["known-networks.plist is never written, so a password may be needed again after reboot.", "Bluetooth vendor commands get synthetic replies; no AWDL/AirDrop; no modem."]
-next_action = ["Find why wifid does not persist known networks (possibly the setup-not-completed filter)."]
+limits = ["known-networks.plist persistence with SetupDone=true awaits on-device reboot test.", "Bluetooth vendor commands get synthetic replies; no AWDL/AirDrop; no modem."]
+next_action = ["Verify known-networks.plist creation and auto-rejoin across reboot on device."]
 evidence = [
   { kind = "source", reference = "docs/notes/wifi.md", result = "Wi-Fi bring-up notes D149-D199." },
 ]
@@ -161,12 +162,13 @@ paths = ["board/audio/**", "kernel/overlay/iokit/Kernel/meizu21-ufs-root/MeizuAm
 inputs = ["ADSP (GLINK, GPR, APM, PRM), two CS35L43 amplifiers at I2C 0x40/0x41, RT6010 haptics, stock amplifier firmware and tunings."]
 configuration = ["CoreAudio HAL plug-in (MeizuAudio.driver) feeds a kernel ring buffer to the DSP; amplifier firmware runs (HALO 2)."]
 procedure = ["Play system sounds or music; the kernel logs MEIZU AUDIO statistics every 2 s."]
-findings = ["The amplifiers are CS35L43 but were configured with Linux cs35l41 errata, OTP unpacking and boost values; using the stock CS35L43 values made the speaker louder (D430).", "A limiter rewritten for the firmware-less fallback (D428) had no effect because every captured stream used the firmware path."]
+findings = ["The amplifiers are CS35L43 but were configured with Linux cs35l41 errata, OTP unpacking and boost values; using the stock CS35L43 values made the speaker louder (D430).", "A limiter rewritten for the firmware-less fallback (D428) had no effect because every captured stream used the firmware path.", "Cross-checking a934734/meizu21-kernel cs35l43.c/.h and m2461-cs35l43-dsp1-spk-prot.wmfw uncovered 5 CS35L43 bugs now fixed in source: IRQ1_EINT_1 bit 31 (DSP_VIRTUAL2_MBOX_WR_EINT1) misread as short fault, VPBR_CONFIG bitfields shifted wrong (0x00005306), 0x2024 (GLOBAL_SYNC) used as mute instead of AMP_CTRL (0x6000), missing ASP_FRAME_CONTROL5 (0x4820=0x100) & TX_WIDTH/TX_WL, and missing Halo CAL_R_SEL (alg 0x5f210 XM 0x193 = 9790) + ALLOW_ACT_BOOT (alg 0x5f224 XM 0x24 = 1) + CS35L43 AUDIO_PAUSE opcode (0x0B000002).", "Added M2461 LPASS VA DMIC hardware setup (TLMM GPIO 2 micbias, LPI TLMM 0x06E80000 gpio 8/9, VA macro 0x06D44000) and AudioReach CODEC_DMA_SOURCE capture graph exposing /dev/hakios-mic (48 kHz 16-bit mono) — host-verified, pending device test."]
 completion = ["Speaker output with acceptable quality; microphone capture."]
-limits = ["Speaker quality is poor for an unknown reason; no microphone."]
-next_action = ["Compare HAL input and DSP-bound samples spectrally without producing sound; check the stock AudioReach graph and speaker calibration."]
+limits = ["CS35L43 sound-quality fixes and /dev/hakios-mic DMIC capture await on-device verification."]
+next_action = ["Build and flash boot image to verify speaker quality and /dev/hakios-mic capture on device."]
 evidence = [
   { kind = "source", reference = "docs/open-issues.md", result = "Speaker quality investigation and attempts." },
+  { kind = "host-test", reference = "board/checks/meizu21_kernel_drivers_test.cpp", result = "Host ASan/UBSan test of CS35L43 register/VPBR/IRQ1/WMFW policy." },
 ]
 
 [[area]]
@@ -177,12 +179,13 @@ paths = ["kernel/overlay/iokit/Kernel/meizu21-ufs-root/battery/**", "board/compo
 inputs = ["ADSP battmgr, AOP/RPMh, TSENS."]
 configuration = ["Screen off: slower polling, panel sleep, GPU IFPC; 10-minute power ring (serial 'power')."]
 procedure = ["Screen off for 600 s, then serial 'power'."]
-findings = ["Screen off for 600 s on USB power: GPU off 100%, 0.04 busy cores, about 1.4 k timer interrupts/s, junction 44 C (D445)."]
+findings = ["Screen off for 600 s on USB power: GPU off 100%, 0.04 busy cores, about 1.4 k timer interrupts/s, junction 44 C (D445).", "Cross-checking a934734/meizu21-kernel qti_battery_charger.c and mz_soc_linearize.c fixed an off-by-one in Meizu21Battmgr wire property IDs (BATT_TEMP=12, CHG_COUNTER=14, CYCLE_COUNT=15, DESIGN=16, FULL=17, CHG_LIM_MAX=11), added stock SOC linearization (FAST_SOC_JUMP=9799), battery/SoC thermal FCC charge-current protection (BC_BATTERY_STATUS_SET 0x31 / BATT_CHG_CTRL_LIM 10), and BC_SHUTDOWN_NOTIFY (0x47) before PSCI SYSTEM_OFF — host-verified, pending device test."]
 completion = ["Battery level and voltage are trusted; standby without heat."]
-limits = ["No charging policy, current or battery temperature protection; behaviour when powered off with USB attached is unresolved; no CPU power collapse."]
-next_action = ["Measure drain off USB and implement CPU idle power collapse."]
+limits = ["Thermal charging limits, SOC linearization, and USB-attached shutdown notify await on-device verification."]
+next_action = ["Verify battery temperature/cycle readouts, thermal charge throttling, and USB-plugged shutdown on device."]
 evidence = [
   { kind = "source", reference = "docs/fixes.md", result = "Standby power changes D442-D445." },
+  { kind = "host-test", reference = "board/checks/meizu21_kernel_drivers_test.cpp", result = "Host ASan/UBSan test of M2461 battmgr wire IDs, SOC mapping parity, thermal FCC hysteresis, and shutdown notify." },
 ]
 
 [[area]]

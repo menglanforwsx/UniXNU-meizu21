@@ -127,7 +127,21 @@ next:if(!end)break;line=end+1;
   "<key>UserDefinedName</key><string>Automatic</string></dict></dict>"
   "<key>System</key><dict><key>Network</key><dict><key>HostNames</key><dict><key>LocalHostName</key><string>Meizu21</string></dict></dict><key>System</key><dict><key>ComputerName</key><string>Meizu 21</string></dict></dict>"
   "</dict></plist>\n";
+  mkdir("/private/var/preferences",0755);chmod("/private/var/preferences",0755);chown("/private/var/preferences",0,0);
   mkdir("/private/var/preferences/SystemConfiguration",0755);
+  /* Mark iOS Setup Assistant completed on disk (if absent) so SetupAssistant.framework / wifid
+   * do not filter out non-managed known networks ("setup not completed") and persist known-networks.plist. */
+  mkdir("/private/var/mobile/Library",0755);chown("/private/var/mobile/Library",501,501);
+  mkdir("/private/var/mobile/Library/Preferences",0755);chown("/private/var/mobile/Library/Preferences",501,501);
+  {static const char buddy[]=
+   "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>"
+   "<key>SetupDone</key><true/><key>SetupFinishedAllSteps</key><true/>"
+   "<key>SetupState</key><integer>10</integer><key>SetupVersion</key><integer>16</integer><key>SetupLastExit</key><integer>1</integer>"
+   "</dict></plist>\n";
+   int bf=open("/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist",O_WRONLY|O_CREAT|O_EXCL,0644);
+   if(bf>=0){(void)write(bf,buddy,sizeof buddy-1);close(bf);chown("/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist",501,501);
+    klog("MEIZU PERSIST: com.apple.purplebuddy.plist seeded (SetupDone=true for wifid)");}
+   else klog("MEIZU PERSIST: com.apple.purplebuddy.plist kept");}
   /* D222: the Wi-Fi network service is written at boot. Waiting for wifid to create it failed in some boots (D221: no Setup service at all, so no DHCP, and
    * the Settings app aborted on the IP configuration page); its content is the one the system makes in a good boot. */
   {int pf=open("/private/var/preferences/SystemConfiguration/preferences.plist",O_WRONLY|O_CREAT|O_EXCL,0644);   /* D432: only when there is none; rewriting it every boot undid a manual DNS */
