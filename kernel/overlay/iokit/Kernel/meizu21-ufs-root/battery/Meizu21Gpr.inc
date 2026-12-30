@@ -898,7 +898,6 @@ void micPump(void *, wait_result_t) {
         }
     }
 }
-} // namespace
 static void micOnReadDone(uint32_t tok, uint32_t status, uint32_t dataBytes) {
     if ((tok & 0xFFFF0000u) != 0x20000000u) return;
     if (__atomic_load_n(&gMicQueued, __ATOMIC_ACQUIRE) > 0) __atomic_fetch_sub(&gMicQueued, 1u, __ATOMIC_ACQ_REL);
@@ -916,6 +915,7 @@ static void micOnReadDone(uint32_t tok, uint32_t status, uint32_t dataBytes) {
     gMicW += n;
     IOSimpleLockUnlock(gMicLock);
 }
+} // namespace
 static int micOpen(dev_t, int, int, struct proc *) {
     if (gMicLock) {IOSimpleLockLock(gMicLock);gMicR = gMicW;IOSimpleLockUnlock(gMicLock);}
     __atomic_fetch_add(&gMicOpen, 1u, __ATOMIC_ACQ_REL);
